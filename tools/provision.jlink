@@ -1,0 +1,31 @@
+// ============================================================================
+//  One-time board provisioning for a BLANK / repurposed nRF52832 board.
+//
+//  WHY: The Arduino/Bluefruit app is linked to run at 0x26000, ON TOP OF the
+//  Nordic S132 SoftDevice (0x0-0x26000). `pio run -t upload` only flashes the
+//  APP, never the SoftDevice, so a board without it just HardFaults on reset
+//  (no beep, invisible over BLE).
+//
+//  We install MBR + S132 6.1.1 SoftDevice ONLY (no bootloader). The MBR then
+//  forwards straight to the SoftDevice, which forwards to the app at 0x26000.
+//  We deliberately do NOT flash the Adafruit bootloader: with a J-Link you
+//  don't need it, and its app-validity gate was refusing to launch the app
+//  (it left the chip sitting in DFU mode -> still no beep / no BLE).
+//
+//  RUN THIS ONCE PER NEW BOARD. After that, plain `pio run -t upload` works.
+//
+//  Usage (from project root, J-Link attached):
+//    "C:\Program Files\SEGGER\JLink_V872\JLink.exe" -CommanderScript tools\provision.jlink
+//
+//  NOTE: build the app first (`pio run`) so firmware.bin exists.
+// ============================================================================
+si SWD
+speed 4000
+device NRF52832_XXAA
+connect
+erase
+loadfile "C:\Users\horva\Documents\PlatformIO\Projects\nRF52832_mdk_TEST\tools\s132_6.1.1_mbr_only.hex"
+loadbin "C:\Users\horva\Documents\PlatformIO\Projects\nRF52832_mdk_TEST\.pio\build\adafruit_feather_nrf52832\firmware.bin", 0x26000
+r
+g
+q

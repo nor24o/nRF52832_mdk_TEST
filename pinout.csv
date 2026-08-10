@@ -1,0 +1,18 @@
+GPIO Pin,Connected Component,Function / Signal,Signal Direction,Notes
+P0.00,32.768kHz Crystal,XL1,Input,LFCLK Crystal Input
+P0.01,32.768kHz Crystal,XL2,Output,LFCLK Crystal Output
+P0.02,Buzzer,BUZZER_PWM,Output,Audio alert driver
+P0.09,GPS Module,UART_TXD,Output,Requires NFCT pin reconfiguration
+P0.10,GPS Module,UART_RXD,Input,Requires NFCT pin reconfiguration
+P0.11,LIS3DH Accelerometer,I2C_SDA / INT1,Bi-directional,Motion sensor data/interrupt line
+P0.12,SX1276 LoRa,SPI_NSS,Output,Active-low SPI Chip Select
+P0.13,SX1276 LoRa,LORA_RST,Output,Hardware active-low reset
+P0.14,SX1276 LoRa,SPI_SCK,Output,SPI Bus Clock
+P0.15,SX1276 LoRa,SPI_MOSI,Output,SPI Data Out
+P0.16,SX1276 LoRa,SPI_MISO,Input,SPI Data In
+P0.17,SX1276 LoRa,DIO0,Input,Interrupt line 0 (Tx/Rx Done)
+P0.19,SX1276 LoRa,DIO1,Input,Interrupt line 1 (Timeout)
+P0.20,SX1276 LoRa,DIO2,Input,Interrupt line 2 (FHSS/CAD)
+P0.21,Reset Button,nRESET,Input,Hardware reset button
+P0.24,LIS3DH Accelerometer,I2C_SCL,Output,I2C Clock line
+XC1/XC2,32MHz Crystal,HFCLK,System Clock,System High-Frequency Clock
