@@ -3,6 +3,14 @@
 #include <SPI.h>
 #include <Wire.h>
 #include <LoRa.h>
+#include <Adafruit_LittleFS.h>
+#include <InternalFileSystem.h>
+using namespace Adafruit_LittleFS_Namespace;
+
+// Enable the nRF52 internal DC/DC converter (~halves radio current). REQUIRES
+// the board to have the DC/DC inductor/LC filter (DCC/DEC4). Set to 0 if the
+// device misbehaves after this change (i.e. the filter isn't fitted).
+#define USE_DCDC 1
 
 // ==========================================
 // PIN DEFINITIONS (nRF52 Master Mapping)
@@ -67,10 +75,13 @@ BLEUart bleuart;
 // Start with the GPS stream OFF so we don't flood the BLE link with NMEA the
 // instant a central connects (that can knock over fragile phones). Toggle with 'g'.
 bool gpsStreamActive = false;
+bool loraRxActive    = false;   // when true, poll for incoming LoRa packets
 
 // State of the switchable power/enable pins (toggled over BLE).
 bool gpsPowerOn = true;    // P0.06 -> TPS62740 (GPS rail)
 bool batDivOn   = false;   // P0.03 -> TR1 (battery divider)
+uint32_t bootCount = 0;    // persisted; increments every boot (persistence proof)
+char g_deviceName[24] = "nRF52-Probe";   // gets a per-chip suffix in setup()
 
 static void setGpsPower(bool on) {
   gpsPowerOn = on;
@@ -96,18 +107,49 @@ void printMenu() {
   bleuart.println("   nRF52 BLE Wireless Test Bench Menu    ");
   bleuart.println("==========================================");
   bleuart.println(" [m] Print menu");
+  bleuart.println(" [i] Show device ID / BLE MAC");
   bleuart.println(" [t] Detect LIS3DH over SPI (WHO_AM_I)");
   bleuart.println(" [a] Read accelerometer X/Y/Z once (run 't' first)");
   bleuart.println(" [c] Toggle continuous accel stream (INT1-synced)");
-  bleuart.println(" [r] Transmit LoRa Test Packet");
+  bleuart.println(" [r] Transmit LoRa packet, then listen");
+  bleuart.println(" [l] Toggle LoRa receive (listen) mode");
   bleuart.println(" [v] Read battery voltage");
   bleuart.println(" [b] Trigger Buzzer Beep");
   bleuart.println(" [x] Probe raw GPS UART (~1.5s)");
   bleuart.println(" [p] Auto-find GPS enable+RX pin (~4s)");
   bleuart.println(" [g] Toggle GPS NMEA Stream");
-  bleuart.println(" [e] Toggle GNSS power (P0.06/TPS62740)");
-  bleuart.println(" [d] Toggle battery divider TR1 (P0.03)");
+  bleuart.println(" [e] Toggle GNSS power (P0.06/TPS62740) *saved*");
+  bleuart.println(" [d] Toggle battery divider TR1 (P0.03) *saved*");
+  bleuart.println(" [z] Reset saved settings to defaults");
+  bleuart.println(" [y] Storage self-test (LittleFS)");
+  bleuart.print  (" (persisted; boot #"); bleuart.print(bootCount);
+  bleuart.println(")");
   bleuart.println("==========================================\n");
+}
+
+// Build a fixed, per-chip device name from the nRF52 factory DEVICEID (a
+// read-only, unique 64-bit serial that never changes and is the same on every
+// flash of this code). Result e.g. "nRF52-Probe-1A2B3C".
+static void buildDeviceId() {
+  uint32_t idl = NRF_FICR->DEVICEID[0];
+  snprintf(g_deviceName, sizeof(g_deviceName), "nRF52-Probe-%06lX",
+           (unsigned long)(idl & 0x00FFFFFF));
+}
+
+// Menu 'i': show the permanent identifiers of this specific board.
+void printDeviceId() {
+  uint32_t idl = NRF_FICR->DEVICEID[0];
+  uint32_t idh = NRF_FICR->DEVICEID[1];
+  char line[44];
+  snprintf(line, sizeof(line), "    Chip ID : %08lX%08lX",
+           (unsigned long)idh, (unsigned long)idl);
+  bleuart.println(line);
+  uint8_t mac[6];
+  Bluefruit.getAddr(mac);                 // little-endian: mac[0] = LSB
+  snprintf(line, sizeof(line), "    BLE MAC : %02X:%02X:%02X:%02X:%02X:%02X",
+           mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
+  bleuart.println(line);
+  bleuart.print("    Name    : "); bleuart.println(g_deviceName);
 }
 
 // --- LIS3DH over the SHARED hardware SPI bus ------------------------------
@@ -298,16 +340,127 @@ void readBattery() {
   bleuart.print(" V  ->  VBAT="); bleuart.print(vbat, 3); bleuart.println(" V");
 }
 
+// Put the radio into receive (polled with parsePacket in loop) or back to sleep.
+static void loraStartRx() { LoRa.idle(); loraRxActive = true; }
+static void loraStopRx()  { loraRxActive = false; LoRa.sleep(); }
+
+// Poll for a received LoRa packet and forward it over BLE. Called from loop().
+static void loraRxStep() {
+  if (!loraRxActive) return;
+  int sz = LoRa.parsePacket();
+  if (sz <= 0) return;
+  char payload[80];
+  int n = 0;
+  while (LoRa.available() && n < (int)sizeof(payload) - 1) payload[n++] = (char)LoRa.read();
+  payload[n] = 0;
+  char line[128];
+  snprintf(line, sizeof(line), "LORA RX [rssi=%d snr=%.1f len=%d]: %s\n",
+           LoRa.packetRssi(), LoRa.packetSnr(), sz, payload);
+  bleuart.write((const uint8_t *)line, strlen(line));
+}
+
 void sendLoRaPacket() {
   bleuart.println("[!] Transmitting LoRa test frame...");
   toneBeep(100);
 
-  LoRa.beginPacket();
+  LoRa.beginPacket();               // wakes the SX1276 to standby
   LoRa.print("nRF52 BLE Packet #");
   LoRa.print(millis());
   LoRa.endPacket();
-
   bleuart.println("    [OK] Radio packet sent.");
+
+  loraStartRx();                    // now listen for a reply
+  bleuart.println("    [RX] Listening for LoRa packets ('l' to stop).");
+}
+
+// --- Persistent settings (LittleFS on internal flash) --------------------
+// Remembers the power-toggle and stream states across resets / power-cycles.
+// nRF52 has no EEPROM; this uses a few reserved flash pages via the SoftDevice-
+// safe LittleFS, so it won't disturb BLE.
+#define CFG_PATH  "/cfg.bin"
+#define CFG_MAGIC 0x4E524633UL   // 'NRF3' validity marker
+
+struct Settings {
+  uint32_t magic;
+  uint8_t  version;
+  bool     gpsPowerOn;
+  bool     batDivOn;
+  bool     gpsStreamActive;
+  bool     accelStreamActive;
+  uint32_t bootCount;
+};
+
+// Returns true if the write+read-back succeeded and matched.
+static bool saveSettings() {
+  Settings s = { CFG_MAGIC, 2, gpsPowerOn, batDivOn, gpsStreamActive, accelStreamActive, bootCount };
+  InternalFS.remove(CFG_PATH);
+  File f = InternalFS.open(CFG_PATH, FILE_O_WRITE);
+  if (!f) return false;
+  size_t w = f.write((const uint8_t *)&s, sizeof(s));
+  f.close();
+  return w == sizeof(s);
+}
+
+static bool loadSettings() {
+  File f = InternalFS.open(CFG_PATH, FILE_O_READ);
+  if (!f) return false;                    // no file yet -> keep defaults
+  Settings s;
+  int n = f.read((void *)&s, sizeof(s));
+  f.close();
+  if (n != (int)sizeof(s) || s.magic != CFG_MAGIC) return false;
+  gpsPowerOn        = s.gpsPowerOn;
+  batDivOn          = s.batDivOn;
+  gpsStreamActive   = s.gpsStreamActive;
+  accelStreamActive = s.accelStreamActive;
+  bootCount         = s.bootCount;
+  return true;
+}
+
+static void resetSettings() {
+  InternalFS.remove(CFG_PATH);             // back to power-on defaults next boot
+  gpsPowerOn = true; batDivOn = false;
+  gpsStreamActive = false; accelStreamActive = false;
+  bootCount = 0;
+  setGpsPower(gpsPowerOn);
+  setBatDiv(batDivOn);
+}
+
+// Menu 'y': directly exercise the storage layer, no power-cycle needed.
+//  1) raw LittleFS write -> read-back -> byte compare on a scratch file
+//  2) real settings round-trip: save, clobber RAM, load, confirm restored
+void storageSelfTest() {
+  bleuart.println("[+] Storage self-test (LittleFS)...");
+
+  // 1) raw round-trip on a scratch file
+  const char *TP = "/selftest.bin";
+  uint32_t wpat[4] = { 0xDEADBEEFUL, 0x12345678UL, (uint32_t)millis(), 0xCAFEF00DUL };
+  uint32_t rpat[4] = { 0, 0, 0, 0 };
+  InternalFS.remove(TP);
+  bool wrote = false, readOk = false;
+  File f = InternalFS.open(TP, FILE_O_WRITE);
+  if (f) { wrote = (f.write((uint8_t *)wpat, sizeof(wpat)) == sizeof(wpat)); f.close(); }
+  f = InternalFS.open(TP, FILE_O_READ);
+  if (f) { readOk = (f.read((void *)rpat, sizeof(rpat)) == (int)sizeof(rpat)); f.close(); }
+  InternalFS.remove(TP);
+  bool rawMatch = wrote && readOk && (memcmp(wpat, rpat, sizeof(wpat)) == 0);
+  bleuart.print("    raw write/read/verify: ");
+  bleuart.println(rawMatch ? "PASS" : "FAIL");
+
+  // 2) settings round-trip in-session (proves save+load without a reset)
+  bool g = gpsPowerOn, b = batDivOn, gs = gpsStreamActive, as = accelStreamActive;
+  bool saved = saveSettings();
+  gpsPowerOn = !g; batDivOn = !b; gpsStreamActive = !gs; accelStreamActive = !as; // clobber RAM
+  bool loaded = loadSettings();
+  bool restored = (gpsPowerOn == g && batDivOn == b &&
+                   gpsStreamActive == gs && accelStreamActive == as);
+  setGpsPower(gpsPowerOn); setBatDiv(batDivOn);   // re-apply to hardware
+  bleuart.print("    settings save+load round-trip: ");
+  bleuart.println((saved && loaded && restored) ? "PASS" : "FAIL");
+
+  bleuart.print("    boot count (survives resets): ");
+  bleuart.println(bootCount);
+  bleuart.println(rawMatch && saved && loaded && restored ? "[OK] Storage works."
+                                                          : "[!] Storage FAILED.");
 }
 
 void setup() {
@@ -320,8 +473,12 @@ void setup() {
   // 2. BLE Radio Setup
   Bluefruit.configPrphBandwidth(BANDWIDTH_MAX);
   Bluefruit.begin();
+#if USE_DCDC
+  sd_power_dcdc_mode_set(NRF_POWER_DCDC_ENABLE);   // ~halves radio current (needs DC/DC inductor)
+#endif
   Bluefruit.setTxPower(4);
-  Bluefruit.setName("nRF52-Probe");
+  buildDeviceId();                 // unique per-chip name from FICR DEVICEID
+  Bluefruit.setName(g_deviceName);
 
   bleuart.begin();
 
@@ -330,9 +487,18 @@ void setup() {
   Bluefruit.Advertising.addService(bleuart);
   Bluefruit.ScanResponse.addName();
   Bluefruit.Advertising.restartOnDisconnect(true);
-  Bluefruit.Advertising.setInterval(32, 244);
+  // Fast (20 ms) for the first 30 s so it's easy to connect, then slow (1 s) to
+  // keep idle advertising current low.
+  Bluefruit.Advertising.setInterval(32, 1600);
   Bluefruit.Advertising.setFastTimeout(30);
   Bluefruit.Advertising.start(0);
+
+  // Load persisted settings (power/stream states) from internal flash, then
+  // bump + persist the boot counter (a simple proof persistence survives resets).
+  InternalFS.begin();
+  loadSettings();
+  bootCount++;
+  saveSettings();
 
   // 3. Initialize Custom Hardware Interfaces
   // Accelerometer chip-select shares the LoRa SPI bus; keep it deasserted (HIGH)
@@ -350,16 +516,20 @@ void setup() {
   LoRa.setPreambleLength(8);
   LoRa.setSyncWord(0x34);
   LoRa.enableCrc();
+  LoRa.sleep();          // park the SX1276 in sleep (~uA) until we transmit
 
   // Switchable power pins. GPS rail ON by default; battery divider OFF (only
   // switched on momentarily while reading). Both toggleable over BLE ('e','d').
   pinMode(PIN_GPS_ENABLE, OUTPUT);
   pinMode(PIN_BATDIV_EN, OUTPUT);
-  setGpsPower(true);     // P0.06 -> enable TPS62740 LOAD (GPS VCC)
-  setBatDiv(false);
-  delay(150);            // let the GPS rail settle before opening the UART
+  setGpsPower(gpsPowerOn);   // apply persisted state (default ON)
+  setBatDiv(batDivOn);       // apply persisted state (default OFF)
+  delay(150);                // let the GPS rail settle before opening the UART
 
   gpsBegin();
+
+  // If an accel stream was persisted, detect+enable the sensor so it can resume.
+  if (accelStreamActive) runI2CScan();
 }
 
 void loop() {
@@ -368,36 +538,50 @@ void loop() {
     uint8_t ch = (uint8_t)bleuart.read();
     switch (ch) {
       case 'm': case 'M': printMenu(); break;
+      case 'i': case 'I': printDeviceId(); break;
       case 't': case 'T': runI2CScan(); break;
       case 'a': case 'A': readAccel(); break;
       case 'c': case 'C':
         if (!accelFound) { runI2CScan(); }     // auto-detect if not done yet
         if (accelFound) {
           accelStreamActive = !accelStreamActive;
+          saveSettings();
           bleuart.print("[OK] Accel stream ");
           bleuart.println(accelStreamActive ? "ENABLED (ACC x,y,z)" : "DISABLED");
         }
         break;
       case 'r': case 'R': sendLoRaPacket(); break;
+      case 'l': case 'L':
+        if (loraRxActive) { loraStopRx(); bleuart.println("[OK] LoRa RX OFF (radio asleep)."); }
+        else              { loraStartRx(); bleuart.println("[OK] LoRa RX ON (listening ~10mA)."); }
+        break;
       case 'v': case 'V': readBattery(); break;
       case 'b': case 'B': toneBeep(150); bleuart.println("[OK] Buzzer tested."); break;
       case 'x': case 'X': gpsRawCheck(); break;
       case 'p': case 'P': gpsFindPins(); break;
       case 'g': case 'G':
         gpsStreamActive = !gpsStreamActive;
+        saveSettings();
         bleuart.print("[OK] GPS NMEA Stream ");
         bleuart.println(gpsStreamActive ? "ENABLED" : "DISABLED");
         break;
       case 'e': case 'E':
         setGpsPower(!gpsPowerOn);
+        saveSettings();
         bleuart.print("[OK] GNSS power (P0.06) ");
-        bleuart.println(gpsPowerOn ? "ON" : "OFF");
+        bleuart.println(gpsPowerOn ? "ON (saved)" : "OFF (saved)");
         break;
       case 'd': case 'D':
         setBatDiv(!batDivOn);
+        saveSettings();
         bleuart.print("[OK] Battery divider TR1 (P0.03) ");
-        bleuart.println(batDivOn ? "ON" : "OFF");
+        bleuart.println(batDivOn ? "ON (saved)" : "OFF (saved)");
         break;
+      case 'z': case 'Z':
+        resetSettings();
+        bleuart.println("[OK] Settings reset to defaults (saved).");
+        break;
+      case 'y': case 'Y': storageSelfTest(); break;
     }
   }
 
@@ -418,4 +602,15 @@ void loop() {
 
   // Stream accelerometer samples over BLE when active (INT1-gated, throttled).
   accelStreamStep();
+
+  // Forward any incoming LoRa packet over BLE.
+  loraRxStep();
+
+  // Low-power: when we are NOT actively polling a stream or listening for LoRa,
+  // sleep the CPU until the next event (BLE command, radio event, interrupt)
+  // instead of spinning. This drops idle/advertising current from ~mA to the
+  // SoftDevice's uA range. While streaming or in LoRa RX we must keep polling.
+  if (!(gpsStreamActive || accelStreamActive || loraRxActive)) {
+    waitForEvent();
+  }
 }

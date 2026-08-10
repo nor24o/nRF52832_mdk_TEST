@@ -6,7 +6,14 @@ buzzer, and battery-voltage monitoring, plus software control of the switchable
 power rails.
 
 Built with **PlatformIO + Adafruit nRF52 Arduino (Bluefruit) + Nordic S132 6.1.1
-SoftDevice**. Advertises as **`nRF52-Probe`** and speaks the Nordic UART Service.
+SoftDevice**. Speaks the Nordic UART Service.
+
+**Every board gets a unique, permanent ID.** The advertised name is
+**`nRF52-Probe-XXXXXX`**, where `XXXXXX` is derived from the nRF52's factory
+`DEVICEID` (a read-only 64-bit serial that never changes and is identical on
+every re-flash of this code). Send **`i`** over BLE to print the full chip ID and
+the BLE MAC. Tools match the `nRF52-Probe` prefix, so multiple boards can be told
+apart in a scan.
 
 ---
 
@@ -48,17 +55,28 @@ Connect to **`nRF52-Probe`** (Nordic UART Service) and send single characters
 | Key | Action |
 |---|---|
 | `m` | print the menu |
+| `i` | show this board's permanent **chip ID + BLE MAC + name** |
 | `t` | detect the LIS3DH over SPI (reads `WHO_AM_I`, must be `0x33`) and enable it |
 | `a` | read accelerometer X/Y/Z once |
 | `c` | toggle continuous accel stream over BLE (`ACC x,y,z`, INT1-synced, ~12.5 Hz) |
-| `r` | transmit a LoRa test packet (868 MHz) + short beep |
+| `r` | transmit a LoRa packet, then **switch to receive** and listen |
+| `l` | toggle LoRa **receive/listen** mode (received packets are forwarded over BLE as `LORA RX [rssi,snr,len]: ...`) |
 | `v` | read battery voltage (switches the divider on, samples, switches it off) |
 | `b` | beep the buzzer |
 | `x` | raw GPS probe (~1.5 s) — shows byte count + a sample of the NMEA |
 | `p` | GPS auto-find: sweeps EN-polarity × RX-pin and reports where NMEA appears |
 | `g` | toggle GPS NMEA stream over BLE (one sentence per notification) |
-| `e` | toggle **GNSS power** (P0.06) — turn the GPS rail off to save battery |
-| `d` | toggle the **battery divider** (TR1 / P0.03) |
+| `e` | toggle **GNSS power** (P0.06) — turn the GPS rail off to save battery *(saved)* |
+| `d` | toggle the **battery divider** (TR1 / P0.03) *(saved)* |
+| `z` | reset saved settings to power-on defaults |
+
+### Persistence
+The nRF52832 has **no EEPROM**, but the firmware keeps a tiny settings file in
+internal flash via **LittleFS (`InternalFS`)** — SoftDevice-safe, so it doesn't
+disturb BLE. The **`e`/`d`/`g`/`c` toggle states are saved automatically** and
+restored on the next boot/power-cycle (e.g. leave the GPS rail off and it stays
+off after a reset). `z` wipes the file back to defaults. Extend `struct Settings`
+in `src/main.cpp` to persist more (LoRa params, battery calibration, etc.).
 
 ---
 
@@ -104,6 +122,27 @@ mem32 0x10001014, 1   ; UICR bootloader ptr: expect FFFFFFFF (no bootloader)
 mem32 0x0000120C ...  ; (UICR 0x1000120C) NFCPINS: FFFFFFFE = P0.09/P0.10 are GPIO
 mem32 0x00026000, 2   ; app vector: SP ~2001xxxx, reset ~0002xxxx
 ```
+
+---
+
+## 3.5 Low-power notes
+
+The nRF52832 is capable of µA-level BLE, but a busy `loop()` keeps the CPU at
+~mA. The firmware applies **quick wins that keep the test bench fully usable**:
+
+- **CPU sleeps** (`waitForEvent()`) whenever no stream is active — idle/advertising
+  drops from ~mA to the SoftDevice's µA range. While `g`/`c` streaming is on it
+  stays awake (the legacy UART has no FIFO and must be polled).
+- **Internal DC/DC** enabled (`USE_DCDC` in `main.cpp`) — roughly halves radio
+  current. **Requires the board's DC/DC inductor**; set `USE_DCDC 0` if the
+  device misbehaves after enabling it.
+- **LoRa parked in `sleep()`** except during a TX (`r`).
+- **Advertising** runs fast (20 ms) for 30 s then slow (1 s) to cut idle current.
+
+The biggest lever is the **GPS**: an active GNSS draws ~20–40 mA and dwarfs
+everything, so turn it off with **`e`** (persisted) when you don't need a fix.
+For true µA-level operation you'd move to a deep-sleep duty-cycle (wake on the
+accel INT1 motion interrupt or an RTC timer) — a larger rework, not included here.
 
 ---
 

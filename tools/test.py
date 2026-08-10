@@ -45,15 +45,22 @@ async def stream_to_nrf(client):
 async def main():
     while True:
         try:
-            print("Searching for 'nRF52-Probe' over Bluetooth...")
-            device = await BleakScanner.find_device_by_name("nRF52-Probe", timeout=5.0)
-            
-            if not device:
+            # Each board advertises a unique per-chip name "nRF52-Probe-XXXXXX",
+            # so match by prefix and connect to the first (or strongest) one.
+            print("Searching for 'nRF52-Probe*' over Bluetooth...")
+            found = await BleakScanner.discover(timeout=5.0)
+            matches = [d for d in found if (d.name or "").startswith("nRF52-Probe")]
+
+            if not matches:
                 print("[-] Device not found. Retrying in 2 seconds...")
                 await asyncio.sleep(2.0)
                 continue
 
-            print(f"[+] Found device ({device.address})! Connecting...")
+            device = matches[0]
+            if len(matches) > 1:
+                print("[*] Multiple boards found:",
+                      ", ".join(f"{d.name}" for d in matches))
+            print(f"[+] Found {device.name} ({device.address})! Connecting...")
 
             async with BleakClient(device) as client:
                 print("[+] Connected! Subscribing to notifications...")
