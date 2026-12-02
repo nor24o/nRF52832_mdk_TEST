@@ -1,188 +1,112 @@
-# nRF52832 LoRa / GPS / Sensor Test Bench
+# nRF52832 Ultra-Low-Power Multi-Mode LoRa + MTK GNSS + LIS3DH + DS18B20 + BLE Tracker
 
-Firmware for a custom **nRF52832** board that exposes every on-board peripheral
-over a **BLE UART** menu: GPS (GNSS), LoRa (SX1276), a LIS3DH accelerometer, a
-buzzer, and battery-voltage monitoring, plus software control of the switchable
-power rails.
-
-Built with **PlatformIO + Adafruit nRF52 Arduino (Bluefruit) + Nordic S132 6.1.1
-SoftDevice**. Speaks the Nordic UART Service.
-
-**Every board gets a unique, permanent ID.** The advertised name is
-**`nRF52-Probe-XXXXXX`**, where `XXXXXX` is derived from the nRF52's factory
-`DEVICEID` (a read-only 64-bit serial that never changes and is identical on
-every re-flash of this code). Send **`i`** over BLE to print the full chip ID and
-the BLE MAC. Tools match the `nRF52-Probe` prefix, so multiple boards can be told
-apart in a scan.
+Firmware for the custom **nRF52832** tracker board (`nRF52-<8-hex-MAC-ID>`, e.g. `nRF52-96B840EB`), built with **PlatformIO + Adafruit nRF52 Arduino (Bluefruit) + Nordic S132 6.1.1 SoftDevice**.
 
 ---
 
-## 1. Pin map
+## 1. Selectable Telemetry Modes (Ultra-Low-Power)
 
-| Function | nRF pin | Notes |
-|---|---|---|
-| Buzzer | **P0.02** | driven with `tone()` (square wave) so passive *and* active buzzers sound |
-| LF crystal | P0.00 / P0.01 | 32.768 kHz. Firmware uses the internal RC (`USE_LFRC`) so BLE works with or without it |
-| **GPS** UART RX | **P0.09** | nRF receives here ← GPS **TX** |
-| **GPS** UART TX | **P0.10** | nRF transmits here → GPS **RX** |
-| **GPS** power enable | **P0.06** | → CTRL of a **TPS62740** load switch; **HIGH = GPS VCC on** |
-| **LoRa** SCK | **P0.14** | SPI clock (shared with accelerometer) |
-| **LoRa** MOSI | **P0.15** | (shared with accelerometer) |
-| **LoRa** MISO | **P0.16** | (shared with accelerometer) |
-| **LoRa** NSS/CS | **P0.12** | active-low chip select |
-| **LoRa** RST | **P0.13** | hardware reset |
-| **LoRa** DIO0 | **P0.17** | TX/RX-done IRQ (DIO1=P0.19, DIO2=P0.20 also wired) |
-| **Accel** (LIS3DH) SCK/MOSI/MISO | P0.14 / P0.15 / P0.16 | **shares the LoRa SPI bus** |
-| **Accel** CS | **P0.11** | its own chip-select (idles HIGH) |
-| **Accel** INT1 | **P0.07** | data-ready interrupt |
-| **Battery** ADC | **P0.04** | AIN2, reads the divider output |
-| **Battery** divider enable | **P0.03** | TR1; **HIGH = divider connected** (only while measuring) |
+Switch modes anytime via the **physical button (`P0.21` hold 1.5 s)** or **LoRa downlink (`0x10 <mode>` / CSV `mode,<0..3>`)**, or fine-tune individual sensors with **`0x11 <sensorMask>`**:
 
-### Power architecture
-- **GPS rail:** `P0.06 → TPS62740 CTRL`. CTRL **LOW disables** the LOAD output;
-  drive **HIGH** to pass VOS → LOAD → GPS VCC.
-- **Battery sense:** `VBAT — R2(100 kΩ) — OUT(P0.04) — R1(216 kΩ) — GND`, gated by
-  **TR1 (P0.03)** so it only draws current during a reading.
-  `VBAT = Vadc × (R1+R2)/R1 = Vadc × 316/216 ≈ Vadc × 1.463`.
+| Mode | Name | Active Sensors | Sleep Floor (net / w/ J-Link) | Best For |
+|---|---|---|---|---|
+| **`0`** | `ALL` *(default)* | Batt + Accel + Temp + GPS + `INT1`/`INT2` | `~6.8 µA` / `~27.8 µA` | Full dynamic start/stop + shock asset tracker |
+| **`1`** | `GPS_ONLY` | Batt + Temp + Interval GPS *(LIS3DH off)* | **`~2.6 µA`** / `~23.6 µA` | Pure periodic GPS tracker (no motion wake) |
+| **`2`** | `TEMP_ULP` | **Batt + Temp ONLY** *(no GPS, no Accel)* | **`~2.6 µA`** / `~23.6 µA` | Multi-year ultra-low-power DS18B20 / temp sensor (~205 ms SF9 TX!) |
+| **`3`** | `SENSORS_ULP` | Batt + Temp + Accel + `INT1`/`INT2` *(no GPS)* | `~6.8 µA` / `~27.8 µA` | Indoor/fixed temp + tilt + motion/shock monitor |
+
+**Custom Sensor Bitmask (`cfg.sensorMask`, opcode `0x11`):**
+- `0x01` Battery (Ch 1) · `0x02` Accel X/Y/Z (Ch 2) · `0x04` Temperature DS18B20/Die (Ch 3/10..13) · `0x08` GPS (Ch 4) · `0x10` LIS3DH `INT1`/`INT2` Wake · `0x20` Passive BLE Scan (Ch 14/15).
+- Disabled channels are omitted from the Cayenne LPP payload automatically to minimize LoRa airtime.
 
 ---
 
-## 2. BLE command menu
+## 2. Physical Push-Button (`P0.21`) & On-Demand BLE Config Terminal
 
-Connect to **`nRF52-Probe`** (Nordic UART Service) and send single characters
-(`\n` optional). Send `m` for the menu.
+Uses `0 nA` `GPIOTE PORT SENSE_LOW` with the board's existing `~44 kΩ` external pull-up:
+- **Hold button while plugging in power:** Plays a rising 2-tone chime and **boots directly into the BLE UART Configuration Terminal** (`nRF52-<8-hex-ID>` or custom BLE alias, Nordic UART Service)!
+  - Connect with **nRF Connect**, **Bluefruit Connect**, **Serial Bluetooth Terminal**, or `python tools/test.py` (auto-matches by NUS UUID even with a custom BLE alias).
+  - Prints full Node ID / Chip Serial / Group Magic / BLE MAC / live readings (including DS18B20 pin polarity & 64-bit probe ROMs) / active config panel automatically on connect.
+  - **All commands are strictly validated against predefined choices / safe ranges** (typing any command alone shows its current value & valid choices):
+    - Identity: `id <8hex|auto>`, `magic <4hex>`, `name <1..15chars|auto>`
+    - Mode & Radio: `mode <0..3>`, `mask <01..3F>`, `chplan <0..6>` (EU868 legal hop/fixed presets), `sf <7..12>`, `bw <125|250|500>`, `cr <5..8>`, `pow <2..20>`, `sw <12|34>`, `rxw <0|500..5000>`, `rxf <0|1>`, `rxiq <0|1>`
+    - Timing & Sensors: `tx <10..86400>`, `mov <0|10..3600>`, `gt <0|5..180>`, `gpsm <0|1>`, `int1/int2 <0..127>`, `stop <0|15..3600>`, `ds <auto|19|20>`, `bcal <0.8..1.5>`, `calbatt <mV>`, `lowbat <2400..3600>`, `toff <-10..10>`, `btnlock <0|1>`, `beacon <0|1>`, `scan <0..10>`, `buzz <0|1>`
+    - Actions: `s` (status), `m` (help), `read` (live read), `send` (exit & send LoRa), `beep`, `reset`, `reboot`, `q` (exit to deep sleep).
+  - Auto-exits after `120 s` of inactivity or a button press, shutting down connectable BLE advertising completely (**`0 nA`** sleep overhead).
+- **While running — Short press (`< 1.2 s`):** Wakes immediately, chirps once, and transmits a fresh telemetry packet.
+- **While running — Medium hold (`1.2–5.0 s`, chirp at 1.2 s):** Cycles Telemetry Mode (`0 → 1 → 2 → 3 → 0`), saves to LittleFS, plays **1, 2, 3, or 4 confirmation beeps**, and transmits an uplink in the new mode.
+- **While running — Long hold (`>= 5.0 s`):** Plays descending chirp and reboots (`NVIC_SystemReset`) — keeping the button held through reboot also enters the BLE Configuration Terminal.
 
-| Key | Action |
-|---|---|
-| `m` | print the menu |
-| `i` | show this board's permanent **chip ID + BLE MAC + name** |
-| `t` | detect the LIS3DH over SPI (reads `WHO_AM_I`, must be `0x33`) and enable it |
-| `a` | read accelerometer X/Y/Z once |
-| `c` | toggle continuous accel stream over BLE (`ACC x,y,z`, INT1-synced, ~12.5 Hz) |
-| `r` | transmit a LoRa packet, then **switch to receive** and listen |
-| `l` | toggle LoRa **receive/listen** mode (received packets are forwarded over BLE as `LORA RX [rssi,snr,len]: ...`) |
-| `v` | read battery voltage (switches the divider on, samples, switches it off) |
-| `b` | beep the buzzer |
-| `x` | raw GPS probe (~1.5 s) — shows byte count + a sample of the NMEA |
-| `p` | GPS auto-find: sweeps EN-polarity × RX-pin and reports where NMEA appears |
-| `g` | toggle GPS NMEA stream over BLE (one sentence per notification) |
-| `e` | toggle **GNSS power** (P0.06) — turn the GPS rail off to save battery *(saved)* |
-| `d` | toggle the **battery divider** (TR1 / P0.03) *(saved)* |
-| `z` | reset saved settings to power-on defaults |
-
-### Persistence
-The nRF52832 has **no EEPROM**, but the firmware keeps a tiny settings file in
-internal flash via **LittleFS (`InternalFS`)** — SoftDevice-safe, so it doesn't
-disturb BLE. The **`e`/`d`/`g`/`c` toggle states are saved automatically** and
-restored on the next boot/power-cycle (e.g. leave the GPS rail off and it stays
-off after a reset). `z` wipes the file back to defaults. Extend `struct Settings`
-in `src/main.cpp` to persist more (LoRa params, battery calibration, etc.).
+> [!NOTE]
+> If a board previously had `UICR->PSELRESET = 21` programmed (hardware reset enabled), run a one-time chip/UICR erase (`tools/provision.jlink` or `nrfjprog --eraseuicr`) so `P0.21` operates as a smart GPIO button instead of hard-resetting.
 
 ---
 
-## 3. Building & flashing
+## 3. Switched-Power Multi-DS18B20 1-Wire Wiring (`P0.19` & `P0.20`)
 
-### 3.1 The most important thing to know
-The app is linked to run at **0x26000, on top of the S132 SoftDevice** (which
-occupies 0x0–0x26000). The stock PlatformIO/J-Link uploader flashes **only the
-app**, never the SoftDevice — so on a **blank board** the CPU HardFaults on reset
-(no BLE, no beep, "does nothing"). This was the original "it doesn't work"
-symptom.
+With the PCB traces from `P0.19` (`DIO1`) and `P0.20` (`DIO2`) disconnected from the SX1276:
 
-This project fixes that: **`Upload` runs a custom flow (`tools/flash_full.py`)
-that flashes the SoftDevice *and* the app.** The SoftDevice is compared and
-**skipped if already present**, so repeat uploads stay fast.
+```text
+  nRF52832 P0.19 (DS18B20_PWR) ──┬── DS18B20 VDD (Red)
+                                 │
+                               [4.7 kΩ]
+                                 │
+  nRF52832 P0.20 (DS18B20_DQ)  ──┴── DS18B20 DQ  (Yellow/White)
+  Board GND                    ───── DS18B20 GND (Black)
+```
 
-### 3.1 REACOVER THE NRF52 Normal workflow (J-Link attached)
-nrfjprog --recover
-
-### 3.2 Normal workflow (J-Link attached)
-```
-pio run                 # build
-pio run -t upload       # build + flash SoftDevice(if needed)+app, reset, run
-```
-`default_envs` is set so the Upload button only targets the test bench, never the
-`pinscan` diagnostic env.
-
-### 3.3 Provisioning a brand-new / previously-bootloadered board
-If a board previously held the Adafruit DFU bootloader (or is otherwise in an odd
-state), do a one-time **full wipe** first, then use the normal upload:
-```
-pio run
-"C:\Program Files\SEGGER\JLink_V872\JLink.exe" -CommanderScript tools\provision.jlink
-```
-`provision.jlink` erases the chip (clearing any stale bootloader pointer in
-UICR), flashes **MBR + S132 SoftDevice** (`tools/s132_6.1.1_mbr_only.hex`), then
-the app. See [tools/README.md](tools/README.md) for verification `mem32` checks.
-
-### 3.4 Verifying from J-Link
-```
-mem32 0x00003000, 4   ; SoftDevice: magic 51B1E5DB @0x3004, size 00026000 @0x3008
-mem32 0x10001014, 1   ; UICR bootloader ptr: expect FFFFFFFF (no bootloader)
-mem32 0x0000120C ...  ; (UICR 0x1000120C) NFCPINS: FFFFFFFE = P0.09/P0.10 are GPIO
-mem32 0x00026000, 2   ; app vector: SP ~2001xxxx, reset ~0002xxxx
-```
+- **Auto-Polarity (`P0.19` ↔ `P0.20`):** As long as `GND` goes to `GND` and the `4.7 kΩ` pull-up is between DS18B20 `VDD` and `DQ`, you can wire `VDD` & `DQ` to `P0.19`/`P0.20` in **either order** — the firmware safely probes both polarities (CRC-8 verified) and saves the detected pin order in flash!
+- Supports **1 to 4 DS18B20 probes in parallel** (auto-discovered via 1-Wire ROM search with CRC-8 verification, 11-bit `0.125 °C` / `375 ms` simultaneous conversion; 64-bit ROM IDs shown in BLE panel).
+- In sleep, both `P0.19` and `P0.20` are driven firmly `LOW` → **`0 nA` leakage**.
+- If no probe is connected, the bus powers off in `< 1 ms` and seamlessly reports the nRF52 die temperature on Ch 3.
 
 ---
 
-## 3.5 Low-power notes
+## 4. LoRa Cayenne LPP Packet Layout (`CA FE <MAC4> <LPP...>`)
 
-The nRF52832 is capable of µA-level BLE, but a busy `loop()` keeps the CPU at
-~mA. The firmware applies **quick wins that keep the test bench fully usable**:
+| Channel | Type | Field | When Included |
+|---|---|---|---|
+| **Ch 1** | `0x02` Analog In | Battery Voltage (`0.01 V`) | `SENS_BATT` (`100 kΩ / 220 kΩ`, `100 ms` settle, `BAT_CAL = 1.138`) |
+| **Ch 2** | `0x71` Accel | LIS3DH X, Y, Z (`0.001 G`) | `SENS_ACCEL` (settled `400 Hz` 12-bit read) |
+| **Ch 3** | `0x67` Temp | Primary Temp (`0.1 °C`: DS18B20 #1, else Die Temp) | `SENS_TEMP` |
+| **Ch 4** | `0x88` GPS | Lat (`0.0001°`), Lon (`0.0001°`), Alt (`0.01 m`) | `SENS_GPS` (MTK `PMTK353` multi-constellation + `GGA`) |
+| **Ch 5** | `0x00` Digital In | State Bitmask (`Boot/Fix/Cached/Accel/Motion/PinRst/Beacon/LowBatt`) | Always |
+| **Ch 6** | `0x00` Digital In | Rolling Sequence Counter (`0..255`) | Always |
+| **Ch 7** | `0x01` Digital Out | Remote Output (`0` = OFF, `1` = ON) | Always |
+| **Ch 8** | `0x00` Digital In | Event Mask (`0x01` Timer, `0x02` MoveStart, `0x04` MoveStop, `0x08` Shock, `0x10` Btn/Trig, `0x20` Moving, `0x40` WDT, `0x80` DS18B20 OK) | Always |
+| **Ch 9** | `0x00` Digital In | Active Telemetry Mode (`0=ALL, 1=GPS, 2=TEMP_ULP, 3=SENS_ULP`) | Always |
+| **Ch 10** | `0x67` Temp | Internal nRF52 Die Temp (`0.1 °C`) | `SENS_TEMP` + DS18B20 present |
+| **Ch 11–13** | `0x67` Temp | Extra DS18B20 Probes #2, #3, #4 (`0.1 °C`) | `SENS_TEMP` + multiple DS18B20s |
+| **Ch 14–15** | `0x00` / `0x02` | Passive BLE Scan unique count + best RSSI (dBm) | `SENS_BLE_SCAN` & `bleScanSec > 0` |
 
-- **CPU sleeps** (`waitForEvent()`) whenever no stream is active — idle/advertising
-  drops from ~mA to the SoftDevice's µA range. While `g`/`c` streaming is on it
-  stays awake (the legacy UART has no FIFO and must be polled).
-- **Internal DC/DC** enabled (`USE_DCDC` in `main.cpp`) — roughly halves radio
-  current. **Requires the board's DC/DC inductor**; set `USE_DCDC 0` if the
-  device misbehaves after enabling it.
-- **LoRa parked in `sleep()`** except during a TX (`r`).
-- **Advertising** runs fast (20 ms) for 30 s then slow (1 s) to cut idle current.
+### Binary Downlink Opcodes (`CAFE <MAC4> [ctrl] <opcodes...>`)
 
-The biggest lever is the **GPS**: an active GNSS draws ~20–40 mA and dwarfs
-everything, so turn it off with **`e`** (persisted) when you don't need a fix.
-For true µA-level operation you'd move to a deep-sleep duty-cycle (wake on the
-accel INT1 motion interrupt or an RTC timer) — a larger rework, not included here.
+| Opcode | Args | CSV Equivalent | Action |
+|---|---|---|---|
+| `01` | `vv` | — | Output OFF (`00`) / ON (`01`) + chirp |
+| `02` | `hh ll` | `tx,<ms>` | Stationary/interval TX period (`uint16` s, min 10 s) |
+| `03` | — | `b` | Beep buzzer |
+| `04` | — | `trig` | Trigger immediate telemetry uplink |
+| `05` | `vv` | `beacon,<0\|1>` | BLE telemetry beacon OFF/ON |
+| `06` | `vv` | `gt,<sec>` | GPS timeout in seconds (`0` = off) |
+| `07` | `vv` | — | RX invert IQ OFF/ON |
+| `08` | `vv` | `sf,<7..12>` | LoRa Spreading Factor (`9` default) |
+| `09` | `vv` | `pow,<2..20>` | LoRa TX power in dBm (`14` default) |
+| `0A` | `vv` | `int1,<0..127>` | LIS3DH `INT1` movement threshold (`32 mg`/LSB) |
+| `0B` | `vv` | `int2,<0..127>` | LIS3DH `INT2` shock threshold (`32 mg`/LSB) |
+| `0C` | `hh ll` | `mov,<ms>` | Moving TX interval (`uint16` s; `0` = fixed) |
+| `0D` | `vv` | `scan,<0..10>` | Passive BLE scan duration in seconds |
+| `0E` | `vv` | `gpsm,<0\|1>` | Motion-only GPS in `MODE_ALL` |
+| `0F` | — | `z` | Reset all settings to factory defaults |
+| **`10`** | `vv` | **`mode,<0..3>`** | **Select Telemetry Mode (`0=ALL, 1=GPS, 2=TEMP_ULP, 3=SENS_ULP`)** |
+| **`11`** | `vv` | **`mask,<val>`** | **Set custom `sensorMask` bitmask (`0x01..0x3F`)** |
 
 ---
 
-## 4. Key design decisions / gotchas
+## 5. Power Profiler Kit II (PPK2) Daemon
 
-- **BLE clock = internal RC (`USE_LFRC`).** A project-local board variant
-  (`variants/feather_nrf52832/`) switches the SoftDevice LF clock off the 32.768
-  kHz crystal to the internal RC oscillator, so BLE works whether or not the
-  crystal is populated/healthy. (Being project-local, it survives framework
-  reinstalls.) Set `USE_LFXO` there if every board has a good crystal.
-- **GPS uses the legacy `NRF_UART0`, not the Adafruit `Uart`/UARTE0 driver.** The
-  UARTE (DMA) instance received nothing on this board (IRQ/peripheral-ownership
-  conflict with the core's `Serial1`); the plain legacy UART reads reliably.
-- **NFC pins as GPIO.** P0.09/P0.10 are NFC pins; `-D CONFIG_NFCT_PINS_AS_GPIOS`
-  makes the core write UICR->NFCPINS to GPIO on first boot (one auto-reset).
-- **Accelerometer shares the LoRa SPI bus** and is driven through the *same*
-  hardware SPI object with its own CS — bit-banging those shared pins corrupted
-  the LoRa driver, so don't reconfigure them.
-- **J-Link probe can wedge** if `JLink.exe` is killed mid-flash (it then hangs
-  with no output). Recovery: kill all `JLink.exe` and wait ~12 s for USB to
-  re-enumerate before retrying. Run build and flash as separate steps.
-
----
-
-## 5. Project layout
-
+```powershell
+python -u tools/ppk_daemon.py          # Hold COM13 open with 3300 mV VOUT ON
+python tools/ppk_measure.py measure 3.0
+python tools/ppk_measure.py por 3.0
 ```
-platformio.ini                     build/flash config (default_envs, custom upload)
-src/main.cpp                       the test-bench firmware
-src/pinscan.cpp                    standalone pin-finder (env: pinscan) - diagnostic
-variants/feather_nrf52832/         project-local board variant (USE_LFRC)
-tools/flash_full.py                custom upload: SoftDevice + app
-tools/provision.jlink              one-time full wipe + SoftDevice + app
-tools/s132_6.1.1_mbr_only.hex      MBR + S132 SoftDevice image
-tools/pinscan_console.py           PC-side console for the pinscan firmware
-tools/README.md                    provisioning details
-```
-
-### The `pinscan` diagnostic firmware (optional)
-`pio run -e pinscan -t upload` flashes a standalone tool that sweeps GPIOs to
-find UART (GPS) activity and probes SPI/pin pairs — used during bring-up to
-discover pins. Not needed for normal operation. Drive it with
-`python tools/pinscan_console.py`.

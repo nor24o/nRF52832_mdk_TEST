@@ -71,10 +71,8 @@ const uint32_t g_ADigitalPinMap[] = {
 
 void initVariant()
 {
-  // LED1 & LED2
-  pinMode(PIN_LED1, OUTPUT);
-  ledOff(PIN_LED1);
-
-  pinMode(PIN_LED2, OUTPUT);
-  ledOff(PIN_LED2);
+  // Do NOT drive PIN_LED1 / PIN_LED2 as outputs here:
+  // On this custom nRF52832 board, P0.17 is SX1276 DIO0 and P0.19 is SX1276 DIO1.
+  // Driving them as LED outputs caused a direct bus contention / short against
+  // the SX1276 push-pull DIO pins (~45-50mA continuous current draw).
 }

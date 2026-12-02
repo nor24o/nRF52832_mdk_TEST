@@ -31,7 +31,22 @@ SD_HEX = os.path.join(env["PROJECT_DIR"], "tools", "s132_6.1.1_mbr_only.hex")
 SCRIPT = env.subst(os.path.join("$BUILD_DIR", "flash_full.jlink"))
 
 
+def _enable_ppk2_power():
+    try:
+        import socket
+        import time
+        s = socket.create_connection(("127.0.0.1", 19876), timeout=2.0)
+        s.sendall(b"on\n")
+        resp = s.recv(256).decode("utf-8", errors="ignore").strip()
+        s.close()
+        time.sleep(0.2)
+        print("[PPK2] Daemon confirmed power ON: %s" % resp)
+    except Exception as e:
+        print("[PPK2] Daemon not reachable (%s) - ensure ppk_daemon.py is running" % e)
+
+
 def _write_script(source, target, env):
+    _enable_ppk2_power()
     app_bin = env.subst("$BUILD_DIR/firmware.bin")
     with open(SCRIPT, "w") as f:
         f.write("si SWD\n")

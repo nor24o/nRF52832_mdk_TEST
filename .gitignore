@@ -3,3 +3,7 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+original_fw_dump/
+rtt_dump*.bin
+tools/__pycache__/
+*.optional

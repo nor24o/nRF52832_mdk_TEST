@@ -35,8 +35,8 @@
 // the cost of ~250ppm accuracy (well within BLE's 500ppm limit) and a few uA.
 // This is the change that makes the firmware connect on all devices.
 // -----------------------------------------------------------------------------
-// #define USE_LFXO   // Board uses 32khz crystal for LF
-#define USE_LFRC      // Board uses internal RC for LF (works with or without crystal)
+#define USE_LFXO      // Board has 32.768kHz external crystal on P0.00/P0.01 (~250nA in sleep)
+// #define USE_LFRC   // Internal RC oscillator fallback
 
 /*----------------------------------------------------------------------------
  *        Headers
@@ -55,9 +55,9 @@ extern "C"
 #define NUM_ANALOG_INPUTS    (8u)
 #define NUM_ANALOG_OUTPUTS   (0u)
 
-// LEDs
-#define PIN_LED1             (17)
-#define PIN_LED2             (19)
+// LEDs (remapped away from P0.17/DIO0 and P0.19/DIO1 so Bluefruit/variant never drives LoRa IRQ lines!)
+#define PIN_LED1             (31)
+#define PIN_LED2             (31)
 
 #define LED_BUILTIN          PIN_LED1
 #define LED_CONN             PIN_LED2

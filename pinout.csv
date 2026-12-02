@@ -1,18 +1,23 @@
 GPIO Pin,Connected Component,Function / Signal,Signal Direction,Notes
-P0.00,32.768kHz Crystal,XL1,Input,LFCLK Crystal Input
-P0.01,32.768kHz Crystal,XL2,Output,LFCLK Crystal Output
-P0.02,Buzzer,BUZZER_PWM,Output,Audio alert driver
-P0.09,GPS Module,UART_TXD,Output,Requires NFCT pin reconfiguration
-P0.10,GPS Module,UART_RXD,Input,Requires NFCT pin reconfiguration
-P0.11,LIS3DH Accelerometer,I2C_SDA / INT1,Bi-directional,Motion sensor data/interrupt line
-P0.12,SX1276 LoRa,SPI_NSS,Output,Active-low SPI Chip Select
-P0.13,SX1276 LoRa,LORA_RST,Output,Hardware active-low reset
-P0.14,SX1276 LoRa,SPI_SCK,Output,SPI Bus Clock
-P0.15,SX1276 LoRa,SPI_MOSI,Output,SPI Data Out
-P0.16,SX1276 LoRa,SPI_MISO,Input,SPI Data In
-P0.17,SX1276 LoRa,DIO0,Input,Interrupt line 0 (Tx/Rx Done)
-P0.19,SX1276 LoRa,DIO1,Input,Interrupt line 1 (Timeout)
-P0.20,SX1276 LoRa,DIO2,Input,Interrupt line 2 (FHSS/CAD)
-P0.21,Reset Button,nRESET,Input,Hardware reset button
-P0.24,LIS3DH Accelerometer,I2C_SCL,Output,I2C Clock line
-XC1/XC2,32MHz Crystal,HFCLK,System Clock,System High-Frequency Clock
+P0.00,32.768kHz Crystal,XL1,Input,External LFCLK Crystal Input (USE_LFXO enabled - ~250nA in sleep)
+P0.01,32.768kHz Crystal,XL2,Output,External LFCLK Crystal Output (USE_LFXO enabled)
+P0.02,Buzzer,BUZZER_PWM,Output,Piezo buzzer; PWM0/1/2 explicitly disabled and pin driven LOW in sleep
+P0.03,Battery Divider Switch,BATDIV_EN (TR1),Output,HIGH enables battery voltage divider during ADC sample; LOW in sleep (0nA leakage)
+P0.04,Battery Divider Output,BATV_ADC (AIN2),Input,SAADC input for battery voltage (100k/220k divider); SAADC disabled and input buffer disconnected in sleep
+P0.05,Always-On Board Rail / IC,RESERVED_HIGH (AIN3),Do Not Drive,Stiffly at VDD (~3.25V ~75 Ohm) even in sleep; unused by factory firmware - keep disconnected (0x02) and NEVER drive LOW
+P0.06,GPS DC/DC (TPS62740 CTRL),PIN_GPS_ENABLE,Output,HIGH enables GPS DC/DC rail during fix window; LOW disables GPS rail (~100nA quiescent)
+P0.07,LIS3DH Accelerometer,ACCEL_INT1,Input,Accelerometer movement start/stop wake interrupt (GPIOTE PORT SENSE_HIGH)
+P0.08,LIS3DH Accelerometer,ACCEL_INT2,Input,Accelerometer shock/impact wake interrupt (GPIOTE PORT SENSE_HIGH; confirmed from hardware & factory firmware)
+P0.09,GPS Module,GPS_TX -> nRF_RX,Input,UART0 RX from GPS (NFCT pin as GPIO); disconnected when GPS rail is OFF to prevent ESD back-powering
+P0.10,GPS Module,nRF_TX -> GPS_RX,Output,UART0 TX to GPS (NFCT pin as GPIO); disconnected when GPS rail is OFF to prevent ESD back-powering
+P0.11,LIS3DH Accelerometer,ACCEL_CS,Output,Active-low SPI Chip Select (idles HIGH; SDO internal pull-up disabled via CTRL_REG0=0x90)
+P0.12,SX1276 LoRa,LORA_NSS,Output,Active-low SPI Chip Select (idles HIGH)
+P0.13,SX1276 LoRa,LORA_RST,Output,Hardware reset for SX1276
+P0.14,SX1276 LoRa + LIS3DH,SPI_SCK,Output,Shared SPIM1 Clock (SPIM1 disabled during sleep)
+P0.15,SX1276 LoRa + LIS3DH,SPI_MOSI,Output,Shared SPIM1 MOSI
+P0.16,SX1276 LoRa + LIS3DH,SPI_MISO,Input,Shared SPIM1 MISO
+P0.17,SX1276 LoRa,LORA_DIO0,Input,TxDone / RxDone interrupt (remapped away from PIN_LED1 in variant.h)
+P0.19,DS18B20 1-Wire Bus (isolated from SX1276 DIO1),DS18B20_PWR,Output,Switched high-drive VCC + 4.7k pull-up power for DS18B20 probe(s); driven LOW (0nA) in sleep (trace to SX1276 DIO1 cut)
+P0.20,DS18B20 1-Wire Bus (isolated from SX1276 DIO2),DS18B20_DQ,Bidirectional,1-Wire data bus (supports 1-4 DS18B20 probes); driven LOW with input disconnected in sleep (trace to SX1276 DIO2 cut)
+P0.21,User Push-Button (external ~44k pull-up),BTN_WAKE,Input,0nA GPIOTE PORT SENSE_LOW button: short press = instant report, 1.5s hold = cycle telemetry mode (0-3), 5s hold = reboot (erase UICR PSELRESET once if previously set as nRESET)
+XC1/XC2,32MHz Crystal,HFCLK,System Clock,External 32MHz High-Frequency Crystal (automatically off during System-ON sleep)

@@ -2,6 +2,7 @@ import asyncio
 import sys
 from bleak import BleakScanner, BleakClient
 
+UART_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 UART_TX_CHAR_UUID = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 UART_RX_CHAR_UUID = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 
@@ -45,11 +46,16 @@ async def stream_to_nrf(client):
 async def main():
     while True:
         try:
-            # Each board advertises a unique per-chip name "nRF52-Probe-XXXXXX",
+            # Each board advertises a unique per-chip name "nRF52-Sensor-XXXXXX",
             # so match by prefix and connect to the first (or strongest) one.
-            print("Searching for 'nRF52-Probe*' over Bluetooth...")
-            found = await BleakScanner.discover(timeout=5.0)
-            matches = [d for d in found if (d.name or "").startswith("nRF52-Probe")]
+            print("Searching for tracker over Bluetooth (hold P0.21 button while plugging in power)...")
+            discovered = await BleakScanner.discover(timeout=5.0, return_adv=True)
+            matches = []
+            for d, adv in discovered.values():
+                name = d.name or adv.local_name or ""
+                uuids = [u.lower() for u in (adv.service_uuids or [])]
+                if name.startswith("nRF52-") or UART_SERVICE_UUID in uuids:
+                    matches.append(d)
 
             if not matches:
                 print("[-] Device not found. Retrying in 2 seconds...")
