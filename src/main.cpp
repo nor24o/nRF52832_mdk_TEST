@@ -362,6 +362,7 @@ static SemaphoreHandle_t g_wakeSem = nullptr;
 static SemaphoreHandle_t g_dio0Sem = nullptr;
 SoftwareTimer            g_wakeTimer;
 SoftwareTimer            g_stopTimer;
+SoftwareTimer            g_wdtFeedTimer;
 
 // Downlink reply & logical output
 static char     g_pendingReply[80];
@@ -370,18 +371,33 @@ static bool     g_triggerAfterRx  = false;
 static bool     g_outputOn        = false;
 
 // ==========================================================================
-//  HARDWARE WATCHDOG TIMER (NRF_WDT - paused in sleep & debugger halt)
+//  HARDWARE WATCHDOG TIMER (NRF_WDT - RUNS IN SLEEP to catch RTC1 hangs!)
 // ==========================================================================
-static void wdtInit(uint32_t awakeTimeoutSec) {
-  NRF_WDT->CONFIG      = (WDT_CONFIG_SLEEP_Pause << WDT_CONFIG_SLEEP_Pos) |
+//  Runs on independent LFCLK (32.768 kHz, ~0.3 uA). A lightweight 120s RTOS
+//  timer feeds it during long sleeps (<1 nA avg). If FreeRTOS/RTC1 EVER stalls
+//  in sleep (e.g. with GPS rail ON), NRF_WDT unconditionally resets the MCU!
+static void wdtInit(uint32_t timeoutSec) {
+  NRF_WDT->CONFIG      = (WDT_CONFIG_SLEEP_Run   << WDT_CONFIG_SLEEP_Pos) |
                          (WDT_CONFIG_HALT_Pause  << WDT_CONFIG_HALT_Pos);
-  NRF_WDT->CRV         = awakeTimeoutSec * 32768UL - 1UL;
+  NRF_WDT->CRV         = timeoutSec * 32768UL - 1UL;
   NRF_WDT->RREN        = (WDT_RREN_RR0_Enabled << WDT_RREN_RR0_Pos);
   NRF_WDT->TASKS_START = 1;
 }
 
 static inline void wdtFeed() {
   NRF_WDT->RR[0] = WDT_RR_RR_Reload;
+}
+
+static void onWdtFeedTimer(TimerHandle_t) {
+  wdtFeed();
+}
+
+// Safe short delay that NEVER enters FreeRTOS tickless sleep for <10 ticks
+// (avoids nRF52832 RTC1 CC[0]=COUNTER+1 compare-miss 4.55-hour hang!)
+static inline void safeDelayMs(uint32_t ms) {
+  if (ms == 0) return;
+  if (ms < 10UL) delayMicroseconds(ms * 1000UL);
+  else           delay(ms);
 }
 
 // ==========================================================================
@@ -721,7 +737,7 @@ static void sampleDs18b20Bus() {
 
   // If AUTO mode and nothing replied on saved polarity, safely probe swapped P0.19 <-> P0.20!
   if (nRoms == 0 && cfg.dsPinMode == 0) {
-    delay(5);
+    safeDelayMs(5);
     uint8_t altOrder = firstOrder ^ 1;
     nRoms = probeDs18b20Order(altOrder, roms);
     if (nRoms > 0 && cfg.dsDetectedOrder != altOrder) {
@@ -941,7 +957,7 @@ static uint16_t sampleBatteryMv() {
   analogReference(AR_INTERNAL);
   analogSampleTime(40);
   analogRead(PIN_BATV_ADC);
-  delay(2);
+  safeDelayMs(2);
   uint32_t sum = 0;
   for (int i = 0; i < 16; i++) sum += analogRead(PIN_BATV_ADC);
   g_lastBattRaw = (uint16_t)(sum / 16);
@@ -1005,7 +1021,7 @@ static void sampleAccelerometer() {
   delay(22);
 
   uint32_t t0 = millis();
-  while (!(accelReadReg(LIS3DH_REG_STATUS) & 0x08) && (millis() - t0) < 15UL) delay(1);
+  while (!(accelReadReg(LIS3DH_REG_STATUS) & 0x08) && (millis() - t0) < 15UL) safeDelayMs(1);
 
   uint8_t r[6];
   SPI_LoRa.beginTransaction(kAccelSpi);
@@ -1082,8 +1098,10 @@ static void accelArmForSleep() {
     accelWriteReg(LIS3DH_REG_CTRL6,    0x00);
   }
 
-  delay(45);
+  // Read REFERENCE first to seed HPF, wait >2 ODR cycles at 25Hz (85ms) so HPF
+  // settles completely before clearing latches & arming INT1/INT2 (prevents false shock IRQs!)
   (void)accelReadReg(LIS3DH_REG_REFERENCE);
+  delay(85);
   (void)accelReadReg(LIS3DH_REG_INT1_SRC);
   (void)accelReadReg(LIS3DH_REG_INT2_SRC);
 
@@ -1226,7 +1244,9 @@ static void acquireGpsBounded(bool runGps) {
     }
     if (g_gpsFixThisCycle) break;
     if (bytesRx == 0 && (millis() - startMs) >= 3000UL) break;
-    if (!gotAny) delay(2);
+    // IMPORTANT: Never call delay(2) here! FreeRTOS tickless idle with 2 ticks can miss
+    // nRF52832 RTC1 CC[0] match and hang for 4.55 hours with GPS ON (30mA)!
+    if (!gotAny) delayMicroseconds(1000);
   }
 
   gpsPowerDown();
@@ -1429,8 +1449,8 @@ static void loraWriteReg(uint8_t reg, uint8_t val) {
 }
 
 static void applyLoraParams() {
-  LoRa.sleep(); delay(2);
-  LoRa.sleep(); delay(2);
+  LoRa.sleep(); safeDelayMs(2);
+  LoRa.sleep(); safeDelayMs(2);
   LoRa.idle();
   LoRa.setGain(0);
   LoRa.setSpreadingFactor(cfg.sf);
@@ -1461,7 +1481,7 @@ static uint32_t loraTransmitBlockingSafe(const uint8_t *buf, size_t len, uint32_
   bool done = g_dio0Sem ? (xSemaphoreTake(g_dio0Sem, pdMS_TO_TICKS(timeoutMs)) == pdTRUE) : false;
   if (!done) {
     uint32_t ws = millis();
-    while (!(loraReadReg(0x12) & 0x08) && (millis() - ws) < 50UL) delay(2);
+    while (!(loraReadReg(0x12) & 0x08) && (millis() - ws) < 50UL) safeDelayMs(2);
   }
   disarmPinSense(PIN_LORA_DIO0);
   loraWriteReg(0x12, 0x08);
@@ -1474,8 +1494,8 @@ static void loraSleepVerified() {
   loraWriteReg(0x01, 0x80); delayMicroseconds(500);
   uint8_t op = loraReadReg(0x01);
   if ((op & 0x07) != 0x00) {
-    loraWriteReg(0x01, 0x81); delay(2);
-    loraWriteReg(0x01, 0x80); delay(2);
+    loraWriteReg(0x01, 0x81); safeDelayMs(2);
+    loraWriteReg(0x01, 0x80); safeDelayMs(2);
     op = loraReadReg(0x01);
   }
   SEGGER_RTT_printf(0, "[LORA SLEEP] OpMode=0x%02X (%s)\n", op, (op & 0x07) == 0 ? "SLEEP ok" : "STUCK!");
@@ -1856,7 +1876,9 @@ static void runTelemetryCycle(uint8_t evtFlags, bool runGps) {
       wdtFeed();
       uint32_t rem = (uint32_t)(deadline - millis());
       uint32_t waitMs = rem < 50UL ? rem : 50UL;
-      if (waitMs > 0 && g_dio0Sem) xSemaphoreTake(g_dio0Sem, pdMS_TO_TICKS(waitMs));
+      // Never enter FreeRTOS tickless sleep for <10 ticks (avoids nRF52 RTC1 compare-miss hang!)
+      if (waitMs >= 10UL && g_dio0Sem) xSemaphoreTake(g_dio0Sem, pdMS_TO_TICKS(waitMs));
+      else if (waitMs > 0)             delayMicroseconds(waitMs * 1000UL);
 
       uint8_t stat = loraReadReg(0x18);
       uint8_t irq  = loraReadReg(0x12);
@@ -1949,7 +1971,7 @@ static void bleSay(const char *s) {
     }
     if (!sent) break;
     off += chunk;
-    delay(6);
+    safeDelayMs(6);
   }
 }
 
@@ -2692,8 +2714,11 @@ void setup() {
   accelWriteReg(LIS3DH_REG_CTRL1, 0x00);
   spiDisableForSleep();
 
-  // 7. Start Hardware Watchdog (30s awake timeout, paused in sleep & debug halt)
-  wdtInit(30);
+  // 7. Start Hardware Watchdog (300s timeout, RUNS IN SLEEP so even an RTC1 hang resets MCU!)
+  //    A lightweight 120s RTOS timer feeds it during long intervals (<1 nA average power).
+  wdtInit(300);
+  g_wdtFeedTimer.begin(120000UL, onWdtFeedTimer);
+  g_wdtFeedTimer.start();
 
   // 8. Create RTC timers (started after optional boot BLE config session)
   g_wakeTimer.begin(cfg.txIntervalMs, onWakeTimer);
