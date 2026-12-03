@@ -360,9 +360,16 @@ static volatile bool g_irqTrigger = false;
 // FreeRTOS semaphores & RTC software timers
 static SemaphoreHandle_t g_wakeSem = nullptr;
 static SemaphoreHandle_t g_dio0Sem = nullptr;
+static SemaphoreHandle_t g_gpsSem  = nullptr;
+static SemaphoreHandle_t g_bleSem  = nullptr;
 SoftwareTimer            g_wakeTimer;
 SoftwareTimer            g_stopTimer;
 SoftwareTimer            g_wdtFeedTimer;
+
+// Interrupt-driven GPS UART0 RX ring buffer (power-of-2 size, lock-free SPSC)
+static volatile uint8_t  g_gpsRing[256];
+static volatile uint16_t g_gpsHead = 0;
+static volatile uint16_t g_gpsTail = 0;
 
 // Downlink reply & logical output
 static char     g_pendingReply[80];
@@ -469,11 +476,43 @@ extern "C" void GPIOTE_IRQHandler(void) {
       NRF_P0->PIN_CNF[PIN_BUTTON] = 0x00000000UL; // Keep readable, disarm SENSE until handled
       g_irqButton = true;
       if (g_wakeSem) xSemaphoreGiveFromISR(g_wakeSem, &woken);
+      if (g_gpsSem)  xSemaphoreGiveFromISR(g_gpsSem,  &woken);
+      if (g_bleSem)  xSemaphoreGiveFromISR(g_bleSem,  &woken);
     }
 
     __DSB();
     portYIELD_FROM_ISR(woken);
   }
+}
+
+// Hardware UART0 RX interrupt handler for MTK GNSS (zero polling, CPU sleeps between NMEA lines!)
+extern "C" void UARTE0_UART0_IRQHandler(void) {
+  BaseType_t woken = pdFALSE;
+  bool wakeTask = false;
+
+  if (NRF_UART0->EVENTS_ERROR) {
+    NRF_UART0->EVENTS_ERROR = 0;
+    NRF_UART0->ERRORSRC = 0x0F;
+  }
+
+  while (NRF_UART0->EVENTS_RXDRDY) {
+    NRF_UART0->EVENTS_RXDRDY = 0;
+    uint8_t c = (uint8_t)NRF_UART0->RXD;
+    uint16_t next = (uint16_t)((g_gpsHead + 1U) & 0xFFU);
+    if (next != g_gpsTail) {
+      g_gpsRing[g_gpsHead] = c;
+      g_gpsHead = next;
+    }
+    if (c == '\n' || ((uint16_t)((g_gpsHead - g_gpsTail) & 0xFFU) >= 128U)) {
+      wakeTask = true;
+    }
+  }
+
+  if (wakeTask && g_gpsSem) {
+    xSemaphoreGiveFromISR(g_gpsSem, &woken);
+  }
+  __DSB();
+  portYIELD_FROM_ISR(woken);
 }
 
 static void onWakeTimer(TimerHandle_t) {
@@ -770,12 +809,9 @@ static void sampleDs18b20Bus() {
   owWriteByte(0xCC); // SKIP ROM
   owWriteByte(0x44); // CONVERT T
 
-  // Sleep CPU during 385ms conversion (feeding WDT)
-  uint32_t t0 = millis();
-  while ((millis() - t0) < 385UL) {
-    wdtFeed();
-    delay(25);
-  }
+  // Single RTOS sleep for 11-bit DS18B20 conversion (385ms, zero polling)
+  wdtFeed();
+  vTaskDelay(pdMS_TO_TICKS(385));
 
   // Read each probe's 9-byte scratchpad and verify CRC-8
   for (uint8_t idx = 0; idx < nRoms; idx++) {
@@ -822,8 +858,13 @@ static void gpsPowerUp() {
 
   pinMode(PIN_GPS_ENABLE, OUTPUT);
   digitalWrite(PIN_GPS_ENABLE, HIGH);
-  delay(30);
+  vTaskDelay(pdMS_TO_TICKS(30));
 
+  g_gpsHead = 0;
+  g_gpsTail = 0;
+  if (g_gpsSem) xSemaphoreTake(g_gpsSem, 0);
+
+  NRF_UART0->INTENCLR      = 0xFFFFFFFFUL;
   NRF_UART0->ENABLE        = 0;
   NRF_UART0->PSELTXD       = PIN_GPS_NRF_TX;
   NRF_UART0->PSELRXD       = PIN_GPS_NRF_RX;
@@ -833,16 +874,23 @@ static void gpsPowerUp() {
   NRF_UART0->EVENTS_ERROR  = 0;
   NRF_UART0->ERRORSRC      = 0x0F;
   NRF_UART0->ENABLE        = 4;
+  NRF_UART0->INTENSET      = UART_INTENSET_RXDRDY_Msk | UART_INTENSET_ERROR_Msk;
+  NVIC_ClearPendingIRQ(UARTE0_UART0_IRQn);
+  NVIC_SetPriority(UARTE0_UART0_IRQn, 6); // APP_IRQ_PRIORITY_LOW (safe for S132 + FreeRTOS)
+  NVIC_EnableIRQ(UARTE0_UART0_IRQn);
   NRF_UART0->TASKS_STARTRX = 1;
   NRF_UART0->TASKS_STARTTX = 1;
 }
 
 static void gpsPowerDown() {
+  NVIC_DisableIRQ(UARTE0_UART0_IRQn);
+  NRF_UART0->INTENCLR     = 0xFFFFFFFFUL;
   NRF_UART0->TASKS_STOPRX = 1;
   NRF_UART0->TASKS_STOPTX = 1;
   NRF_UART0->ENABLE       = 0;
   NRF_UART0->PSELTXD      = 0xFFFFFFFF;
   NRF_UART0->PSELRXD      = 0xFFFFFFFF;
+  NVIC_ClearPendingIRQ(UARTE0_UART0_IRQn);
 
   // Errata 89 workaround (~22 uA saved)
   *(volatile uint32_t *)0x40002FFC = 0;
@@ -1198,9 +1246,9 @@ static void acquireGpsBounded(bool runGps) {
   SEGGER_RTT_printf(0, "[GPS] Rail ON (P0.06=HIGH), timeout=%us...\n", cfg.gpsTimeoutSec);
   gpsPowerUp();
 
-  delay(250);
+  vTaskDelay(pdMS_TO_TICKS(250));
   gpsUartWrite("$PMTK353,1,1,1,1,0*2B\r\n");
-  delay(50);
+  vTaskDelay(pdMS_TO_TICKS(50));
   gpsUartWrite("$PMTK314,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0*29\r\n");
 
   uint32_t startMs = millis();
@@ -1210,21 +1258,22 @@ static void acquireGpsBounded(bool runGps) {
   static char line[112];
   uint8_t len = 0;
 
-  // Keep button wake armed during long GPS waits so user can interrupt immediately!
+  // Keep button wake armed during GPS search so user can interrupt immediately!
   armButtonWake();
 
-  while ((millis() - startMs) < timeoutMs) {
+  // Pure interrupt-driven NMEA receive loop: CPU sleeps on g_gpsSem between 1Hz sentences!
+  while (true) {
     wdtFeed();
     if (g_irqButton) {
       SEGGER_RTT_printf(0, "[GPS] Interrupted by button press!\n");
       break;
     }
-    bool gotAny = false;
-    while (NRF_UART0->EVENTS_RXDRDY) {
-      NRF_UART0->EVENTS_RXDRDY = 0;
-      char c = (char)NRF_UART0->RXD;
+
+    // Drain any bytes buffered by UARTE0_UART0_IRQHandler
+    while (g_gpsTail != g_gpsHead) {
+      char c = (char)g_gpsRing[g_gpsTail];
+      g_gpsTail = (uint16_t)((g_gpsTail + 1U) & 0xFFU);
       bytesRx++;
-      gotAny = true;
       if (c == '\n' || c == '\r') {
         if (len > 6) {
           line[len] = 0;
@@ -1242,11 +1291,16 @@ static void acquireGpsBounded(bool runGps) {
         line[len++] = c;
       }
     }
+
     if (g_gpsFixThisCycle) break;
-    if (bytesRx == 0 && (millis() - startMs) >= 3000UL) break;
-    // IMPORTANT: Never call delay(2) here! FreeRTOS tickless idle with 2 ticks can miss
-    // nRF52832 RTC1 CC[0] match and hang for 4.55 hours with GPS ON (30mA)!
-    if (!gotAny) delayMicroseconds(1000);
+    uint32_t elapsed = millis() - startMs;
+    if (elapsed >= timeoutMs) break;
+    if (bytesRx == 0 && elapsed >= 3000UL) break;
+
+    uint32_t rem = timeoutMs - elapsed;
+    if (bytesRx == 0 && (3000UL - elapsed) < rem) rem = 3000UL - elapsed;
+    uint32_t waitMs = rem > 1000UL ? 1000UL : (rem < 50UL ? 50UL : rem);
+    if (g_gpsSem) xSemaphoreTake(g_gpsSem, pdMS_TO_TICKS(waitMs));
   }
 
   gpsPowerDown();
@@ -1284,8 +1338,8 @@ static void runBlePassiveScan() {
   Bluefruit.Scanner.useActiveScan(false);
   Bluefruit.Scanner.setInterval(160, 80);
   Bluefruit.Scanner.start(0);
-  uint32_t t0 = millis();
-  while ((millis() - t0) < (uint32_t)durSec * 1000UL) { wdtFeed(); delay(50); }
+  wdtFeed();
+  vTaskDelay(pdMS_TO_TICKS((uint32_t)durSec * 1000UL));
   Bluefruit.Scanner.stop();
 }
 
@@ -1875,10 +1929,10 @@ static void runTelemetryCycle(uint8_t evtFlags, bool runGps) {
     while ((int32_t)(millis() - deadline) < 0 && (int32_t)(millis() - hardLimit) < 0) {
       wdtFeed();
       uint32_t rem = (uint32_t)(deadline - millis());
-      uint32_t waitMs = rem < 50UL ? rem : 50UL;
-      // Never enter FreeRTOS tickless sleep for <10 ticks (avoids nRF52 RTC1 compare-miss hang!)
-      if (waitMs >= 10UL && g_dio0Sem) xSemaphoreTake(g_dio0Sem, pdMS_TO_TICKS(waitMs));
-      else if (waitMs > 0)             delayMicroseconds(waitMs * 1000UL);
+      if (rem < 20UL) break;
+      uint32_t waitMs = rem < 250UL ? rem : 250UL;
+      // Interrupt-driven wait on SX1276 DIO0 (RxDone wakes instantly!)
+      if (g_dio0Sem) xSemaphoreTake(g_dio0Sem, pdMS_TO_TICKS(waitMs));
 
       uint8_t stat = loraReadReg(0x18);
       uint8_t irq  = loraReadReg(0x12);
@@ -1938,6 +1992,15 @@ static void runTelemetryCycle(uint8_t evtFlags, bool runGps) {
 //  or `python tools/test.py`. Advertises as "nRF52-<ID>".
 static void onBleConnect(uint16_t) {
   g_bleJustConnected = true;
+  if (g_bleSem) xSemaphoreGive(g_bleSem);
+}
+
+static void onBleRx(uint16_t) {
+  if (g_bleSem) xSemaphoreGive(g_bleSem);
+}
+
+static void onBleNotify(uint16_t, bool enabled) {
+  if (enabled && g_bleSem) xSemaphoreGive(g_bleSem);
 }
 
 static void bleSay(const char *s) {
@@ -2478,6 +2541,8 @@ static bool g_bleUartInited = false;
 static bool runBleConfigSession() {
   if (!g_bleUartInited) {
     bleuart.begin();
+    bleuart.setRxCallback(onBleRx);
+    bleuart.setNotifyCallback(onBleNotify);
     g_bleUartInited = true;
   }
   SEGGER_RTT_printf(0, "[BLE CFG] Opening BLE UART config terminal as '%s' (120s idle timeout)...\n", g_deviceName);
@@ -2566,14 +2631,20 @@ static bool runBleConfigSession() {
       break;
     }
 
-    if ((millis() - lastActivityMs) >= kIdleTimeoutMs) {
+    uint32_t idleElapsed = millis() - lastActivityMs;
+    if (idleElapsed >= kIdleTimeoutMs) {
       SEGGER_RTT_printf(0, "[BLE CFG] 120s idle timeout -> exiting BLE config\n");
       if (Bluefruit.connected()) bleSay("[TIMEOUT] Exiting BLE config -> deep sleep.");
       exitAction = 1;
       break;
     }
 
-    delay(25);
+    // Event-driven wait: wakes immediately on BLE connect, CCCD notify, RX byte, or button IRQ!
+    if (!bleuart.available() && !g_irqButton) {
+      uint32_t rem = kIdleTimeoutMs - idleElapsed;
+      uint32_t waitMs = rem > 2000UL ? 2000UL : (rem < 50UL ? 50UL : rem);
+      if (g_bleSem) xSemaphoreTake(g_bleSem, pdMS_TO_TICKS(waitMs));
+    }
   }
 
   // Cleanly disconnect & shut down connectable BLE advertising -> 0 nA overhead in sleep!
@@ -2699,6 +2770,8 @@ void setup() {
   // 5. Initialize 0 nA GPIOTE PORT interrupts & FreeRTOS semaphores
   g_wakeSem = xSemaphoreCreateBinary();
   g_dio0Sem = xSemaphoreCreateBinary();
+  g_gpsSem  = xSemaphoreCreateBinary();
+  g_bleSem  = xSemaphoreCreateBinary();
   gpiotePortInit();
 
   // 6. Initialize SPI, SX1276 LoRa (sleep), and LIS3DH
