@@ -270,7 +270,7 @@ static const Settings kDefaultCfg = {
   5,                                             // CR 4/5
   0x12,                                          // Private sync word
   14,                                            // 14 dBm EU868 ERP
-  6,                                             // INT1 ~192mg movement
+  8,                                             // INT1 ~256mg movement (DUR=3 -> 120ms)
   80,                                            // INT2 ~2.56g shock
   120,                                           // 120s stop delay
   false,                                         // BLE beacon off
@@ -1061,8 +1061,13 @@ static void sampleAccelerometer() {
 
   disarmPinSense(PIN_ACCEL_INT1);
   disarmPinSense(PIN_ACCEL_INT2);
-  accelWriteReg(LIS3DH_REG_CTRL3, 0x00);
-  accelWriteReg(LIS3DH_REG_CTRL6, 0x00);
+  accelWriteReg(LIS3DH_REG_CTRL3,    0x00);
+  accelWriteReg(LIS3DH_REG_CTRL6,    0x00);
+  accelWriteReg(LIS3DH_REG_CTRL5,    0x00); // Clear LIR_INT1/LIR_INT2 before changing ODR/HPF!
+  accelWriteReg(LIS3DH_REG_INT1_CFG, 0x00);
+  accelWriteReg(LIS3DH_REG_INT2_CFG, 0x00);
+  (void)accelReadReg(LIS3DH_REG_INT1_SRC);
+  (void)accelReadReg(LIS3DH_REG_INT2_SRC);
   accelWriteReg(LIS3DH_REG_CTRL2, 0x00);
   accelWriteReg(LIS3DH_REG_CTRL4, 0x88); // BDU=1, +/-2g, HR 12-bit
   accelWriteReg(LIS3DH_REG_CTRL1, 0x77); // 400Hz HR (7/ODR settle = 17.5ms)
@@ -1121,27 +1126,27 @@ static void accelArmForSleep() {
   g_accelOk = true;
 
   // 25 Hz Low-Power (~4 uA), +/-4g (32 mg/LSB), HPF removes gravity in any orientation
-  // Per ST AN3308 §4.3:
-  //   1. Disable INT1/INT2 outputs while switching from 400Hz HR -> 25Hz LP.
-  //   2. Wait >1 ODR sample (60ms) so 25Hz LP captures the real gravity vector.
-  //   3. Read REFERENCE (0x26) to zero the HPF against the live 25Hz LP sample!
-  //   4. Wait 1 more ODR sample (50ms), THEN enable INT1/INT2 & clear latches.
+  // Per ST LIS3DH datasheet §3.2.1 & AN3308 §4.3:
+  //   1. Switching 400Hz +/-2g HR -> 25Hz +/-4g LP takes 7/ODR = 280ms to settle!
+  //   2. Disable INT1/INT2, switch to 25Hz LP, wait 300ms so the ADC & HPF settle completely.
+  //   3. Read REFERENCE (0x26) to zero the HPF against the settled 25Hz LP gravity vector.
+  //   4. Wait 80ms (2 full 25Hz samples), THEN enable INT1/INT2 & clear latches.
   accelWriteReg(LIS3DH_REG_CTRL3,    0x00);
   accelWriteReg(LIS3DH_REG_CTRL6,    0x00);
+  accelWriteReg(LIS3DH_REG_CTRL5,    0x00); // Non-latched: nRF52 GPIOTE PORT latches edges in HW!
   accelWriteReg(LIS3DH_REG_INT1_CFG, 0x00);
   accelWriteReg(LIS3DH_REG_INT2_CFG, 0x00);
   accelWriteReg(LIS3DH_REG_CTRL1,    0x3F);
   accelWriteReg(LIS3DH_REG_CTRL2,    0x03); // HPM=00 (reset by REFERENCE), HP_IA1=1, HP_IA2=1
   accelWriteReg(LIS3DH_REG_CTRL4,    0x10); // +/-4g
-  accelWriteReg(LIS3DH_REG_CTRL5,    0x0A); // LIR_INT1=1, LIR_INT2=1
 
-  vTaskDelay(pdMS_TO_TICKS(60));
+  vTaskDelay(pdMS_TO_TICKS(300));           // Full 7/ODR (280ms) mode-switch turn-on settle!
   (void)accelReadReg(LIS3DH_REG_REFERENCE); // Latch settled 25Hz LP gravity vector!
-  vTaskDelay(pdMS_TO_TICKS(50));
+  vTaskDelay(pdMS_TO_TICKS(80));            // 2 full ODR samples with HPF = 0.00g
 
   if (cfg.int1Ths > 0) {
     accelWriteReg(LIS3DH_REG_INT1_THS, cfg.int1Ths > 127 ? 127 : cfg.int1Ths);
-    accelWriteReg(LIS3DH_REG_INT1_DUR, 2);
+    accelWriteReg(LIS3DH_REG_INT1_DUR, 3);  // 3/25Hz = 120ms sustained motion
     accelWriteReg(LIS3DH_REG_INT1_CFG, 0x2A);
     accelWriteReg(LIS3DH_REG_CTRL3,    0x40);
   }
@@ -1153,9 +1158,15 @@ static void accelArmForSleep() {
     accelWriteReg(LIS3DH_REG_CTRL6,    0x20);
   }
 
-  // Clear any startup latch and verify INT pins are LOW before arming GPIOTE
-  (void)accelReadReg(LIS3DH_REG_INT1_SRC);
-  (void)accelReadReg(LIS3DH_REG_INT2_SRC);
+  // Clear any startup status and log INT1/INT2 pin levels before arming GPIOTE
+  uint8_t s1 = accelReadReg(LIS3DH_REG_INT1_SRC);
+  uint8_t s2 = accelReadReg(LIS3DH_REG_INT2_SRC);
+  NRF_P0->PIN_CNF[PIN_ACCEL_INT1] = 0x00000000UL;
+  NRF_P0->PIN_CNF[PIN_ACCEL_INT2] = 0x00000000UL;
+  SEGGER_RTT_printf(0, "[ACCEL ARM] s1=0x%02X s2=0x%02X P7=%d P8=%d\n",
+                    s1, s2,
+                    (int)((NRF_P0->IN >> PIN_ACCEL_INT1) & 1U),
+                    (int)((NRF_P0->IN >> PIN_ACCEL_INT2) & 1U));
 
   g_irqMotion = false;
   g_irqShock  = false;
@@ -1690,81 +1701,106 @@ static void execDownlinkData(const uint8_t *d, size_t n) {
     uint8_t op = d[i++];
     switch (op) {
       case 0x01:
-        if (i >= n) return;
+        if (i >= n) { i = n; break; }
         g_outputOn = (d[i++] != 0);
         beepPattern(g_outputOn);
         break;
       case 0x02: {
-        if (i + 1 >= n) return;
+        if (i + 1 >= n) { i = n; break; }
         uint16_t sec = ((uint16_t)d[i] << 8) | d[i + 1]; i += 2;
-        if (sec < 10) sec = 10;
-        cfg.txIntervalMs = (uint32_t)sec * 1000UL; dirty = true; applyActiveWakePeriod();
+        if (sec >= 10) {
+          cfg.txIntervalMs = (uint32_t)sec * 1000UL; dirty = true; applyActiveWakePeriod();
+        }
         break;
       }
       case 0x03:
-        tone(PIN_BUZZER, 2700, 150); delay(170); buzzerPowerDown();
+        tone(PIN_BUZZER, 2700, 150); vTaskDelay(pdMS_TO_TICKS(170)); buzzerPowerDown();
         break;
       case 0x04:
         g_triggerAfterRx = true;
         break;
       case 0x05:
-        if (i >= n) return;
+        if (i >= n) { i = n; break; }
         cfg.bleBeaconEnabled = (d[i++] != 0); dirty = true; updateBleBeacon();
         break;
-      case 0x06:
-        if (i >= n) return;
-        cfg.gpsTimeoutSec = d[i++]; dirty = true;
-        break;
-      case 0x07:
-        if (i >= n) return;
-        cfg.rxInvertIq = (d[i++] != 0); dirty = true;
-        break;
-      case 0x08:
-        if (i >= n) return;
-        cfg.sf = (uint8_t)constrain((int)d[i++], 7, 12); dirty = true;
-        break;
-      case 0x09:
-        if (i >= n) return;
-        cfg.txPowerDbm = (int8_t)constrain((int)d[i++], 2, 20); dirty = true;
-        break;
-      case 0x0A:
-        if (i >= n) return;
-        cfg.int1Ths = (uint8_t)constrain((int)d[i++], 0, 127); dirty = true;
-        break;
-      case 0x0B:
-        if (i >= n) return;
-        cfg.int2Ths = (uint8_t)constrain((int)d[i++], 0, 127); dirty = true;
-        break;
-      case 0x0C: {
-        if (i + 1 >= n) return;
-        uint16_t sec = ((uint16_t)d[i] << 8) | d[i + 1]; i += 2;
-        if (sec > 0 && sec < 10) sec = 10;
-        cfg.movingIntervalMs = (uint32_t)sec * 1000UL; dirty = true; applyActiveWakePeriod();
+      case 0x06: {
+        if (i >= n) { i = n; break; }
+        uint8_t v = d[i++];
+        if (v == 0 || (v >= 5 && v <= 180)) { cfg.gpsTimeoutSec = v; dirty = true; }
         break;
       }
-      case 0x0D:
-        if (i >= n) return;
-        cfg.bleScanSec = (uint8_t)constrain((int)d[i++], 0, 10);
-        if (cfg.bleScanSec > 0) cfg.sensorMask |= SENS_BLE_SCAN;
-        else                    cfg.sensorMask &= ~SENS_BLE_SCAN;
-        dirty = true;
+      case 0x07:
+        if (i >= n) { i = n; break; }
+        cfg.rxInvertIq = (d[i++] != 0); dirty = true;
         break;
+      case 0x08: {
+        if (i >= n) { i = n; break; }
+        uint8_t v = d[i++];
+        if (v >= 7 && v <= 12) { cfg.sf = v; dirty = true; }
+        break;
+      }
+      case 0x09: {
+        if (i >= n) { i = n; break; }
+        uint8_t v = d[i++];
+        if (v >= 2 && v <= 20) { cfg.txPowerDbm = (int8_t)v; dirty = true; }
+        break;
+      }
+      case 0x0A: {
+        if (i >= n) { i = n; break; }
+        uint8_t v = d[i++];
+        if (v <= 127) { cfg.int1Ths = v; dirty = true; }
+        break;
+      }
+      case 0x0B: {
+        if (i >= n) { i = n; break; }
+        uint8_t v = d[i++];
+        if (v <= 127) { cfg.int2Ths = v; dirty = true; }
+        break;
+      }
+      case 0x0C: {
+        if (i + 1 >= n) { i = n; break; }
+        uint16_t sec = ((uint16_t)d[i] << 8) | d[i + 1]; i += 2;
+        if (sec == 0 || (sec >= 10 && sec <= 3600)) {
+          cfg.movingIntervalMs = (uint32_t)sec * 1000UL; dirty = true; applyActiveWakePeriod();
+        }
+        break;
+      }
+      case 0x0D: {
+        if (i >= n) { i = n; break; }
+        uint8_t v = d[i++];
+        if (v <= 10) {
+          cfg.bleScanSec = v;
+          if (cfg.bleScanSec > 0) cfg.sensorMask |= SENS_BLE_SCAN;
+          else                    cfg.sensorMask &= ~SENS_BLE_SCAN;
+          dirty = true;
+        }
+        break;
+      }
       case 0x0E:
-        if (i >= n) return;
+        if (i >= n) { i = n; break; }
         cfg.gpsMotionOnly = (d[i++] != 0); dirty = true;
         break;
       case 0x0F:
-        resetSettings(); applyActiveWakePeriod(); updateBleBeacon(); dirty = false;
+        resetSettings(); refreshDeviceName(); applyActiveWakePeriod(); updateBleBeacon(); dirty = false;
         break;
-      case 0x10:
-        if (i >= n) return;
-        applyTelemetryMode(d[i++], true);
-        dirty = false;
+      case 0x10: {
+        if (i >= n) { i = n; break; }
+        uint8_t m = d[i++];
+        if (m < TMODE_COUNT) { applyTelemetryMode(m, true); dirty = false; }
         break;
-      case 0x11:
-        if (i >= n) return;
-        cfg.sensorMask = d[i++]; dirty = true; applyActiveWakePeriod();
+      }
+      case 0x11: {
+        if (i >= n) { i = n; break; }
+        uint8_t m = d[i++];
+        if (m >= 0x01 && m <= 0x3F) { cfg.sensorMask = m; dirty = true; applyActiveWakePeriod(); }
         break;
+      }
+      case 0x12: {
+        if (i >= n) { i = n; break; }
+        uint8_t pIdx = d[i++];
+        if (pIdx < CHPLAN_COUNT) { cfg.txChPlan = pIdx; g_hopIndex = 0; dirty = true; }
+        break;
+      }
       default:
         i = n;
         break;
@@ -2100,9 +2136,18 @@ static const char *dsModeDesc() {
   return (cfg.dsPinMode == 1) ? "FORCED P19=PWR,P20=DQ" : "FORCED P20=PWR,P19=DQ";
 }
 
+static const char *fmtDeciC(char *buf, size_t n, int16_t deciC, bool showPlus = false) {
+  int v = (int)deciC;
+  const char *sign = (v < 0) ? "-" : (showPlus ? "+" : "");
+  int av = v < 0 ? -v : v;
+  snprintf(buf, n, "%s%d.%d", sign, av / 10, av % 10);
+  return buf;
+}
+
 static void blePrintStatusPanel() {
   ble_gap_addr_t mac = Bluefruit.getAddr();
   uint32_t nid = activeNodeId();
+  char t1[12], t2[12];
   bleSay("");
   bleSay("====== TRACKER CONFIG PANEL ======");
   blePrintf(" Name    : %s%s", g_deviceName, cfg.customName[0] ? " (custom)" : " (auto)");
@@ -2114,15 +2159,15 @@ static void blePrintStatusPanel() {
   bleSay("--- Live Readings ---");
   blePrintf(" Battery : %u mV (raw=%u, cal=%.3f, low<%u)",
             (unsigned)g_lastBattMv, (unsigned)g_lastBattRaw, (double)cfg.battCal, (unsigned)cfg.lowBattMv);
-  blePrintf(" DieTemp : %d.%d C (trim=%+d.%d C)",
-            (int)(g_dieTempDeciC / 10), (int)abs(g_dieTempDeciC % 10),
-            (int)(cfg.dieTempOffDeciC / 10), (int)abs(cfg.dieTempOffDeciC % 10));
+  blePrintf(" DieTemp : %s C (trim=%s C)",
+            fmtDeciC(t1, sizeof(t1), g_dieTempDeciC),
+            fmtDeciC(t2, sizeof(t2), cfg.dieTempOffDeciC, true));
   blePrintf(" DS18Pin : %s", dsModeDesc());
   if (g_dsCount > 0) {
     for (uint8_t i = 0; i < g_dsCount; i++) {
-      blePrintf(" DS18 #%u : %d.%d C [%02X%02X%02X%02X%02X%02X%02X%02X]",
+      blePrintf(" DS18 #%u : %s C [%02X%02X%02X%02X%02X%02X%02X%02X]",
                 (unsigned)(i + 1),
-                (int)(g_dsTempDeciC[i] / 10), (int)abs(g_dsTempDeciC[i] % 10),
+                fmtDeciC(t1, sizeof(t1), g_dsTempDeciC[i]),
                 g_dsRoms[i][0], g_dsRoms[i][1], g_dsRoms[i][2], g_dsRoms[i][3],
                 g_dsRoms[i][4], g_dsRoms[i][5], g_dsRoms[i][6], g_dsRoms[i][7]);
     }
@@ -2919,7 +2964,14 @@ void loop() {
       if (evtFlags & (EVT_MOTION_START | EVT_SHOCK)) g_lastAlertTxMs = now;
       runTelemetryCycle(evtFlags, runGps);
     } else {
-      accelArmForSleep();
+      // If we only woke on LIS3DH INT1/INT2 (no TX needed), LIS3DH is ALREADY settled in
+      // 25Hz LP mode — re-arm its sense pins without resetting the HPF!
+      if ((doMotion || doShock) && !doButton && (cfg.sensorMask & SENS_MOTION_IRQ)) {
+        if (cfg.int1Ths > 0) armPinSenseHigh(PIN_ACCEL_INT1); else disarmPinSense(PIN_ACCEL_INT1);
+        if (cfg.int2Ths > 0) armPinSenseHigh(PIN_ACCEL_INT2); else disarmPinSense(PIN_ACCEL_INT2);
+      } else {
+        accelArmForSleep();
+      }
       ds18b20PowerDown();
       spiDisableForSleep();
       armButtonWake();
