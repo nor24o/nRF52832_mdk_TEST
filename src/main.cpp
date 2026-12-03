@@ -1121,19 +1121,29 @@ static void accelArmForSleep() {
   g_accelOk = true;
 
   // 25 Hz Low-Power (~4 uA), +/-4g (32 mg/LSB), HPF removes gravity in any orientation
-  accelWriteReg(LIS3DH_REG_CTRL1, 0x3F);
-  accelWriteReg(LIS3DH_REG_CTRL2, 0x03);
-  accelWriteReg(LIS3DH_REG_CTRL4, 0x10);
-  accelWriteReg(LIS3DH_REG_CTRL5, 0x0A);
+  // Per ST AN3308 §4.3:
+  //   1. Disable INT1/INT2 outputs while switching from 400Hz HR -> 25Hz LP.
+  //   2. Wait >1 ODR sample (60ms) so 25Hz LP captures the real gravity vector.
+  //   3. Read REFERENCE (0x26) to zero the HPF against the live 25Hz LP sample!
+  //   4. Wait 1 more ODR sample (50ms), THEN enable INT1/INT2 & clear latches.
+  accelWriteReg(LIS3DH_REG_CTRL3,    0x00);
+  accelWriteReg(LIS3DH_REG_CTRL6,    0x00);
+  accelWriteReg(LIS3DH_REG_INT1_CFG, 0x00);
+  accelWriteReg(LIS3DH_REG_INT2_CFG, 0x00);
+  accelWriteReg(LIS3DH_REG_CTRL1,    0x3F);
+  accelWriteReg(LIS3DH_REG_CTRL2,    0x03); // HPM=00 (reset by REFERENCE), HP_IA1=1, HP_IA2=1
+  accelWriteReg(LIS3DH_REG_CTRL4,    0x10); // +/-4g
+  accelWriteReg(LIS3DH_REG_CTRL5,    0x0A); // LIR_INT1=1, LIR_INT2=1
+
+  vTaskDelay(pdMS_TO_TICKS(60));
+  (void)accelReadReg(LIS3DH_REG_REFERENCE); // Latch settled 25Hz LP gravity vector!
+  vTaskDelay(pdMS_TO_TICKS(50));
 
   if (cfg.int1Ths > 0) {
     accelWriteReg(LIS3DH_REG_INT1_THS, cfg.int1Ths > 127 ? 127 : cfg.int1Ths);
     accelWriteReg(LIS3DH_REG_INT1_DUR, 2);
     accelWriteReg(LIS3DH_REG_INT1_CFG, 0x2A);
     accelWriteReg(LIS3DH_REG_CTRL3,    0x40);
-  } else {
-    accelWriteReg(LIS3DH_REG_INT1_CFG, 0x00);
-    accelWriteReg(LIS3DH_REG_CTRL3,    0x00);
   }
 
   if (cfg.int2Ths > 0) {
@@ -1141,15 +1151,9 @@ static void accelArmForSleep() {
     accelWriteReg(LIS3DH_REG_INT2_DUR, 0);
     accelWriteReg(LIS3DH_REG_INT2_CFG, 0x2A);
     accelWriteReg(LIS3DH_REG_CTRL6,    0x20);
-  } else {
-    accelWriteReg(LIS3DH_REG_INT2_CFG, 0x00);
-    accelWriteReg(LIS3DH_REG_CTRL6,    0x00);
   }
 
-  // Read REFERENCE first to seed HPF, wait >2 ODR cycles at 25Hz (85ms) so HPF
-  // settles completely before clearing latches & arming INT1/INT2 (prevents false shock IRQs!)
-  (void)accelReadReg(LIS3DH_REG_REFERENCE);
-  delay(85);
+  // Clear any startup latch and verify INT pins are LOW before arming GPIOTE
   (void)accelReadReg(LIS3DH_REG_INT1_SRC);
   (void)accelReadReg(LIS3DH_REG_INT2_SRC);
 
